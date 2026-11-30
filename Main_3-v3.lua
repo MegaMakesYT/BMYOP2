@@ -1,12 +1,34 @@
 local component = require("component")
 local event = require("event")
 local computer = require("computer")
-local term = require("term")
-local unicode = require("unicode")
 
 local hasSerLib, serLib = pcall(require, "serialization")
 if not hasSerLib or type(serLib) ~= "table" then
   serLib = nil
+end
+
+local hasTermLib, termLib = pcall(require, "term")
+if not hasTermLib or type(termLib) ~= "table" then
+  termLib = nil
+end
+
+local hasUniLib, uniLib = pcall(require, "unicode")
+if not hasUniLib or type(uniLib) ~= "table" then
+  uniLib = nil
+end
+
+local function uSub(str, i, j)
+  local s = tostring(str or "")
+  if uniLib and type(uniLib.sub) == "function" then
+    return uniLib.sub(s, i, j)
+  end
+  return string.sub(s, i, j)
+end
+
+local function setCursorSafe(x, y)
+  if termLib and type(termLib.setCursor) == "function" then
+    pcall(termLib.setCursor, x, y)
+  end
 end
 
 local gpu = component.gpu
@@ -664,6 +686,39 @@ local function resetAll()
   end
 end
 
+local function readLineSafe(x, y, promptText, maskChar)
+  gpu.set(x, y, promptText)
+  if termLib and type(termLib.read) == "function" then
+    setCursorSafe(x + #promptText, y)
+    local opts = maskChar and { pwchar = maskChar } or nil
+    local ok, inp = pcall(termLib.read, opts)
+    if ok and type(inp) == "string" then
+      return inp:gsub("[\r\n]", "")
+    end
+  end
+
+  local buf = ""
+  local curX = x + #promptText
+  while true do
+    local shown = maskChar and string.rep(maskChar, #buf) or buf
+    gpu.set(curX, y, shown .. " ")
+    local ev, _, char, code = event.pull("key_down")
+    if ev == "key_down" then
+      local isEnter = (char == 13 or code == 28 or code == 13)
+      local isBackspace = (char == 8 or code == 14 or code == 8)
+      if isEnter then
+        return buf
+      elseif isBackspace then
+        if #buf > 0 then
+          buf = string.sub(buf, 1, #buf - 1)
+        end
+      elseif char and char >= 32 and char <= 126 then
+        buf = buf .. string.char(char)
+      end
+    end
+  end
+end
+
 local function promptPin()
   local w, h = gpu.getResolution()
   resetColor()
@@ -676,10 +731,8 @@ local function promptPin()
   gpu.set(4, 7, "Ebene 1 (Leer) : Anzeige & Summer abstellen")
   gpu.set(4, 8, "Ebene 2 (1337) : Betreiber (Reset, Abschaltung, Revision)")
   gpu.set(4, 9, "Ebene 3 (9999) : Errichter/FW (Config, Wizard, Overrides)")
-  gpu.set(4, 11, "PIN eingeben: ")
-  term.setCursor(18, 11)
-  local ok, pin = pcall(term.read, { pwchar = "*" })
-  if ok and type(pin) == "string" then
+  local pin = readLineSafe(4, 11, "PIN eingeben: ", "*")
+  if type(pin) == "string" then
     pin = pin:gsub("\n", ""):gsub("^%s+", ""):gsub("%s+$", "")
   else
     pin = ""
@@ -819,13 +872,13 @@ local function drawListBox(x, y, w, title, items, view, formatItem)
   local nxtLbl = "[>]"
 
   local nxtX = x + w - #nxtLbl
-  local prvX = prvX - #prvLbl - 1
+  local prvX = nxtX - #prvLbl - 1
   local refX = prvX - #refLbl - 1
 
   setColor(COLORS.WHITE, COLORS.BG_PANEL)
   gpu.set(x, y, string.rep(" ", w))
   local titleStr = string.format("%s (%d)", title, #(items or {}))
-  gpu.set(x, y, unicode.sub(titleStr, 1, math.max(1, refX - x - 1)))
+  gpu.set(x, y, uSub(titleStr, 1, math.max(1, refX - x - 1)))
 
   if refX > x then
     setColor(COLORS.BLUE, COLORS.BG_PANEL)
@@ -843,7 +896,7 @@ local function drawListBox(x, y, w, title, items, view, formatItem)
     if entry then
       if entry.kind == "separator" then
         setColor(COLORS.FG_MUTED, COLORS.BG_MAIN)
-        gpu.set(x, cy, unicode.sub(entry.label, 1, w))
+        gpu.set(x, cy, uSub(entry.label, 1, w))
       else
         local it = entry.item
         local isSel = (ui.selectedId == (it.id or entry.index))
@@ -863,7 +916,7 @@ local function drawListBox(x, y, w, title, items, view, formatItem)
           fg = COLORS.GREEN
         end
         setColor(fg, bg)
-        gpu.set(x, cy, unicode.sub(selPrefix .. txt .. string.rep(" ", w), 1, w))
+        gpu.set(x, cy, uSub(selPrefix .. txt .. string.rep(" ", w), 1, w))
       end
     end
   end
@@ -875,7 +928,7 @@ local function drawListBox(x, y, w, title, items, view, formatItem)
     #rows)
   setColor(COLORS.FG_MUTED, COLORS.BG_MAIN)
   gpu.set(x, statusY, string.rep(" ", w))
-  gpu.set(x, statusY, unicode.sub(posTxt, 1, w))
+  gpu.set(x, statusY, uSub(posTxt, 1, w))
   resetColor()
 
   view.bounds = {
@@ -968,13 +1021,7 @@ local function handleListClick(view, px, py)
 end
 
 local function safePromptLine(x, y, label)
-  gpu.set(x, y, label)
-  term.setCursor(x + #label, y)
-  local ok, inp = pcall(term.read)
-  if ok and type(inp) == "string" then
-    return inp:gsub("\n", ""):gsub("\r", "")
-  end
-  return nil
+  return readLineSafe(x, y, label, nil)
 end
 
 -- =========================================================
@@ -1074,7 +1121,7 @@ local function openWizard(editItem, editIdx)
     drawLine(7,  3, string.format("3) Etage/Bereich : %s", wz.floor))
     drawLine(8,  4, string.format("4) Meldegruppe   : %s", wz.group))
     drawLine(9,  5, string.format("5) Laufkarte/Ort : %s", wz.card ~= "" and wz.card or "(keine)"))
-    drawLine(10, 6, string.format("6) IO-Koppler    : %s (%d/%d)", unicode.sub(curAddr, 1, 24), #addrs > 0 and wz.ioIdx or 0, #addrs))
+    drawLine(10, 6, string.format("6) IO-Koppler    : %s (%d/%d)", uSub(curAddr, 1, 24), #addrs > 0 and wz.ioIdx or 0, #addrs))
     drawLine(11, 7, string.format("7) Seite & Modus : Seite %d  |  %s", wz.side, modeLabel))
 
     setColor(COLORS.FG_MUTED, COLORS.BG_MAIN)
@@ -1283,8 +1330,8 @@ local function drawHeaderAndLeds(w)
 
   setColor(lcdFg, lcdBg)
   gpu.fill(2, 5, w - 2, 2, " ")
-  gpu.set(3, 5, unicode.sub(line1, 1, w - 4))
-  gpu.set(3, 6, unicode.sub(line2, 1, w - 4))
+  gpu.set(3, 5, uSub(line1, 1, w - 4))
+  gpu.set(3, 6, uSub(line2, 1, w - 4))
   resetColor()
 end
 
@@ -1322,26 +1369,26 @@ local function redraw()
 
       if rightW >= 22 then
         setColor(COLORS.WHITE, COLORS.BG_PANEL)
-        gpu.set(rightX, 8, unicode.sub("== STEUERUNGEN / FBF ==", 1, rightW))
+        gpu.set(rightX, 8, uSub("== STEUERUNGEN / FBF ==", 1, rightW))
         local rolesShow = { "FST OUT", "RWA OUT", "ZUKO OUT", "EMA OUT", "HORN OUT", "UE-BMA", "UE-STOER" }
         for i, rName in ipairs(rolesShow) do
           local ov = state.overrides[rName]
           local ovTxt = (ov == nil) and "AUTO" or (ov and "HAND-EIN" or "HAND-AUS")
           setColor(ov ~= nil and COLORS.YELLOW or COLORS.FG_TEXT, COLORS.BG_MAIN)
-          gpu.set(rightX, 9 + i, unicode.sub(string.format("%-9s : %s", rName, ovTxt), 1, rightW))
+          gpu.set(rightX, 9 + i, uSub(string.format("%-9s : %s", rName, ovTxt), 1, rightW))
         end
 
         local selItem = getSelectedItem()
         setColor(COLORS.WHITE, COLORS.BG_PANEL)
-        gpu.set(rightX, 18, unicode.sub("-- AUSWAHL DETAIL --", 1, rightW))
+        gpu.set(rightX, 18, uSub("-- AUSWAHL DETAIL --", 1, rightW))
         resetColor()
         if selItem then
-          gpu.set(rightX, 19, unicode.sub("Name : " .. (selItem.name or "-"), 1, rightW))
-          gpu.set(rightX, 20, unicode.sub("Ort  : " .. (selItem.floor or "-") .. " / " .. (selItem.group or "-"), 1, rightW))
-          gpu.set(rightX, 21, unicode.sub("Karte: " .. ((selItem.card and selItem.card ~= "") and selItem.card or "-"), 1, rightW))
+          gpu.set(rightX, 19, uSub("Name : " .. (selItem.name or "-"), 1, rightW))
+          gpu.set(rightX, 20, uSub("Ort  : " .. (selItem.floor or "-") .. " / " .. (selItem.group or "-"), 1, rightW))
+          gpu.set(rightX, 21, uSub("Karte: " .. ((selItem.card and selItem.card ~= "") and selItem.card or "-"), 1, rightW))
         else
           setColor(COLORS.FG_MUTED, COLORS.BG_MAIN)
-          gpu.set(rightX, 19, unicode.sub("Eintrag anklicken", 1, rightW))
+          gpu.set(rightX, 19, uSub("Eintrag anklicken", 1, rightW))
         end
       end
 
@@ -1365,7 +1412,7 @@ local function redraw()
           if line:find("%[ALARM%]") then setColor(COLORS.RED, COLORS.BG_MAIN)
           elseif line:find("%[STOER%]") or line:find("%[VORAL%]") or line:find("%[ABSCH%]") then setColor(COLORS.YELLOW, COLORS.BG_MAIN)
           else setColor(COLORS.FG_TEXT, COLORS.BG_MAIN) end
-          gpu.set(2, 9 + i, unicode.sub(line, 1, w - 3))
+          gpu.set(2, 9 + i, uSub(line, 1, w - 3))
         end
       end
       setColor(COLORS.FG_MUTED, COLORS.BG_MAIN)
@@ -1381,7 +1428,7 @@ local function redraw()
         local dis = isItemDisabled(it) and " [AB]" or ""
         return string.format("#%02d [%s|%-8s] %-16s %s/%s IO:%s S:%d (%s)%s",
           idx, it.kind, it.role or "?", it.name or "-", it.floor or "-", it.group or "-",
-          unicode.sub(it.addr or "-", 1, 6), it.side or 0, pol, dis)
+          uSub(it.addr or "-", 1, 6), it.side or 0, pol, dis)
       end)
 
       setColor(COLORS.FG_MUTED, COLORS.BG_MAIN)
